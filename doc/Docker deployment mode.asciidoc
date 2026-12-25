@@ -1,0 +1,117 @@
+= Sell-Your-Saas - Docker deployment mode
+This document describes the optional Docker deployment mode for SellYourSaas Deployment servers.
+:source-highlighter: red
+:title: Document Docker deployment mode of SellYourSaas
+:subject: This document describes the optional Docker deployment mode of SellYourSaas Deployment servers.
+:keywords: sellyoursaas, saas, docker, podman, apache, reverse proxy
+:toc: manual
+:toclevels: 3
+:toc-title: Table of contents
+:toc-placement: preamble
+
+<<<<
+
+== Introduction
+
+Docker mode is an *opt-in* per-tenant runtime for Deployment servers. The default runtime remains *baremetal* (Unix user, Apache vhost, optional PHP-FPM / jail). Existing installs are unchanged until an administrator sets `deploymentmode=docker`.
+
+This document covers host prerequisites and the hybrid architecture. Runtime wiring of `scripts/lib/deploy_docker.sh` is added in later changes of the Docker mode series.
+
+See also *Documentation SellYourSaas - Deployment Servers - EN*.
+
+<<<<
+
+== Opt-in configuration
+
+In `/etc/sellyoursaas.conf` on the Deployment server:
+
+[source,conf]
+---------------
+# Deployment mode for per-tenant runtime (default when absent: baremetal)
+#deploymentmode=baremetal
+# Docker image used when deploymentmode=docker
+#dockerimage=
+# First host port allocated to Docker tenant containers
+#dockerportbase=20000
+# Docker network used by tenant containers
+#dockernetwork=sellyoursaas
+# Container engine command (docker or podman)
+#dockerengine=docker
+---------------
+
+* When `deploymentmode` is absent or set to `baremetal`, scripts keep the current baremetal behavior.
+* Set `deploymentmode=docker` only after the host prerequisites below are in place.
+* `dockerimage` must be a *pinned* image reference (tag or digest) hosted on a registry the Deployment server can pull from.
+* `dockerportbase` is the first loopback TCP port used to publish tenant containers (`127.0.0.1:<port>`).
+* `dockernetwork` is the dedicated container network (default name `sellyoursaas`).
+* `dockerengine` is `docker` or `podman`.
+
+<<<<
+
+== Hybrid architecture
+
+Docker mode keeps the shared services that already run on the Deployment server and isolates only the per-tenant web runtime:
+
+* *Shared MariaDB* stays on the host (or on the existing deployment database server). Tenant containers reach it over the dedicated Docker network. Databases, users, and grants are still provisioned by SellYourSaas; they are not moved into per-tenant database containers.
+* *Host Apache* still terminates TLS for instance hostnames (wildcard or custom certificates). For a live instance it reverse-proxies HTTPS to the tenant container on `http://127.0.0.1:__dockerPort__/`. Suspended and maintenance vhosts keep the current redirect behavior (`suspended.php` / `maintenance.php`).
+* *Bind-mounted volume* `<targetdir>/<osu>/<dbn>` (default `/home/jail/home/<osu>/<dbn>`) remains the instance files tree. The container mounts that directory so backups, undeploy archives, and host-side tools keep working on the same paths.
+* Tenant isolation is provided by the container. Host Apache vhosts for Docker mode therefore omit `AssignUserID` (mpm-itk) and `AADefaultHatName` (AppArmor).
+
+Apache templates used by this mode (same placeholder style as `vhostHttps-sellyoursaas*.template`):
+
+* `scripts/templates/vhostHttps-docker-sellyoursaas.template`
+* `scripts/templates/vhostHttps-docker-sellyoursaas-suspended.template`
+* `scripts/templates/vhostHttps-docker-sellyoursaas-maintenance.template`
+
+There is no separate HTTP-only or custom-URL template family: custom URLs reuse the same HTTPS templates, as in baremetal mode.
+
+<<<<
+
+== Host prerequisites
+
+Install and enable these on each Deployment server that will run `deploymentmode=docker`.
+
+=== Container engine
+
+* Docker Engine, or Podman with a Docker-compatible CLI.
+* The engine service must start at boot.
+* The account that runs deployment actions (root via the remote agent / sudo) must be able to create networks, pull images, and start containers.
+
+=== Apache modules
+
+Host Apache must load:
+
+* `mod_proxy`
+* `mod_proxy_http`
+* `mod_headers`
+* `mod_rewrite` and `mod_ssl` (already required by the current Deployment server install)
+
+[source,bash]
+---------------
+a2enmod proxy proxy_http headers rewrite ssl
+systemctl reload apache2
+---------------
+
+=== Dedicated Docker network
+
+Create a network named as in `dockernetwork` (default `sellyoursaas`). Tenant containers join this network so they can reach the *shared MariaDB*.
+
+[source,bash]
+---------------
+docker network create sellyoursaas
+---------------
+
+MariaDB must accept connections from that network (bind address, user host grants, and host firewall). Do not publish tenant HTTP ports on a public interface: the vhost templates proxy only to `127.0.0.1`.
+
+=== Container registry and pinned images
+
+* Host a registry (or use an existing one) that stores the tenant application image.
+* Build images from a maintained Dockerfile for the SaaS application. Example starting point: https://github.com/chamilo/docker-chamilo[`chamilo/docker-chamilo`].
+* Pin the image in `dockerimage=` (immutable tag or digest). Do not use a floating `latest` tag in production.
+* The Deployment server must be able to authenticate to the registry and pull the pinned image.
+
+<<<<
+
+== What stays the same
+
+DNS (BIND), shared MariaDB provisioning, cron, `cliafter`, backups, and instance/database archiving stay on the host, as in baremetal mode. Only the per-tenant web runtime and its Apache vhost change when Docker mode is enabled.

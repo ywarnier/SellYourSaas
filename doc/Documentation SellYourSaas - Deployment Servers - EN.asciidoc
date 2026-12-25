@@ -67,6 +67,8 @@ This document describes the installation of a *Deployment server* (the server th
 The *Master server* must be installed first (see the document *Documentation SellYourSaas - Master Server - EN*).
 The description of how Sell-Your-Saas works, the annexes and the troubleshooting are also available in that document.
 
+An optional *Docker deployment mode* is available for Deployment servers. It is opt-in and documented in link:Docker deployment mode.asciidoc[Docker deployment mode].
+
 <<<<
 
 == Installation of the machine and OS
@@ -877,6 +879,8 @@ remotebackupdir=/mnt/diskbackup
 
 Set *masterserver* to 0, *dnsserver* and *instanceserver* to 1 on Deployment servers.
 Do not forget to set a value for *databasepass*. We will reuse this value later.
+
+Leave `deploymentmode` unset or set to `baremetal` unless you are enabling the optional Docker runtime. See link:Docker deployment mode.asciidoc[Docker deployment mode] for host prerequisites.
 
 
 * Create a file */etc/sellyoursaas-public.conf* on the server (on the *Master* and *Deployment* servers)
@@ -3583,6 +3587,14 @@ sudo service datadog-agent start
 sudo service datadog-agent status
 vi /var/log/datadog/agent.log
 ---------------
+
+<<<<
+
+== Optional Docker deployment mode
+
+Docker mode is opt-in via `deploymentmode=docker` in `/etc/sellyoursaas.conf`. When the key is absent, the Deployment server stays in `baremetal` mode with no change for existing installs.
+
+Host prerequisites, the hybrid architecture (shared MariaDB, host Apache TLS reverse proxy, bind-mounted instance directory), and the Docker Apache vhost templates are described in link:Docker deployment mode.asciidoc[Docker deployment mode].
 
 <<<<
 

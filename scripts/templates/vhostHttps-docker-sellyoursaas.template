@@ -1,0 +1,119 @@
+<VirtualHost *:80>
+		# __ VitualHostHead __ is defined on contract.
+        __VirtualHostHead__
+
+        ServerName __webAppDomain__
+        ServerAdmin __webAdminEmail__
+        ServerAlias __webAppAliases__
+        DocumentRoot __webAppPath__/htdocs
+
+        AddDefaultCharset UTF-8
+
+        # Possible values include: debug, info, notice, warn, error, crit, alert, emerg.
+        LogLevel info
+
+        #ErrorLog __osUserPath__/__webAppLogName___error.log
+        #TransferLog ${APACHE_LOG_DIR}/__webAppLogName___access.log
+        CustomLog ${APACHE_LOG_DIR}/other_vhosts_access.log vhost_combined
+        CustomLog ${APACHE_LOG_DIR}/other_vhosts_pid.log "%v:%p %h %P %t \"%r\" %>s %O"
+
+        RewriteEngine On
+        # This will enable the Rewrite capabilities
+
+        RewriteCond %{HTTPS} !=on
+        # This checks to make sure the connection is not already HTTPS
+
+        RewriteRule ^/?(.*) https://%{SERVER_NAME}/$1 [R,L]
+        # This rule will redirect users from their original location, to the same location but using HTTPS.
+        # i.e.  http://www.example.com/foo/ to https://www.example.com/foo/
+        # The leading slash is made optional so that this will work either in httpd.conf
+        # or .htaccess context
+
+</VirtualHost>
+
+<VirtualHost *:443>
+        __VirtualHostHead__
+
+        ServerName __webAppDomain__
+        ServerAdmin __webAdminEmail__
+        ServerAlias __webAppAliases__
+        DocumentRoot __webAppPath__/htdocs
+
+        AddDefaultCharset UTF-8
+
+        # Isolation is handled by the tenant container: no AssignUserID / AADefaultHatName.
+
+		# __ AllowOverride __ is defined on package.
+		# __ IncludeFromContract __ is defined on contract.
+		# For example: "Require ip 1.2.3.4"
+		# or "IncludeOptional /etc/apache2/sellyoursaas-online/__webAppDomain__-directory-options.conf"
+        <Location "/">
+        <RequireAll>
+        Require all granted
+        __IncludeFromContract__
+        </RequireAll>
+        </Location>
+
+        # ACME HTTP-01 / Let's Encrypt challenges from the bind-mounted instance directory.
+        Alias /.well-known/ __webAppPath__/htdocs/.well-known/
+        <Directory "__webAppPath__/htdocs/.well-known">
+        	AllowOverride FileInfo
+        	Require all granted
+        </Directory>
+
+        # Possible values include: debug, info, notice, warn, error, crit, alert, emerg.
+        LogLevel info
+
+        #ErrorLog __osUserPath__/__webAppLogName___error.log
+        #TransferLog ${APACHE_LOG_DIR}/__webAppLogName___access.log
+        CustomLog ${APACHE_LOG_DIR}/other_vhosts_access.log vhost_combined
+        CustomLog ${APACHE_LOG_DIR}/other_vhosts_pid.log "%v:%p %h %P %t \"%r\" %>s %O"
+
+        # Compress returned resources of type php pages, text file export, css and javascript
+        AddOutputFilterByType DEFLATE text/html text/plain text/xml text/css text/javascript application/javascript application/x-javascript
+
+        # Netscape 4.x has some problems...
+        BrowserMatch ^Mozilla/4 gzip-only-text/html
+
+        # Netscape 4.06-4.08 have some more problems
+        BrowserMatch ^Mozilla/4\.0[678] no-gzip
+
+        # MSIE masquerades as Netscape, but it is fine
+        BrowserMatch \bMSIE !no-gzip !gzip-only-text/html
+
+        #   SSL Engine Switch:
+        #   Enable/Disable SSL for this virtual host.
+        SSLEngine on
+
+        # Host Apache terminates TLS and reverse-proxies to the tenant container.
+        # The container HTTP port is published on the loopback interface only.
+        ProxyRequests Off
+        ProxyPreserveHost On
+        ProxyTimeout 300
+        RequestHeader set X-Forwarded-Proto "https"
+        RequestHeader set X-Forwarded-Port "443"
+
+        RewriteEngine On
+        # WebSocket upgrade to the tenant container (needs mod_proxy / mod_proxy_http).
+        RewriteCond %{HTTP:Upgrade} websocket [NC]
+        RewriteCond %{HTTP:Connection} upgrade [NC]
+        RewriteRule ^/?(.*) ws://127.0.0.1:__dockerPort__/$1 [P,L]
+
+        ProxyPass /.well-known/ !
+        ProxyPass / http://127.0.0.1:__dockerPort__/
+        ProxyPassReverse / http://127.0.0.1:__dockerPort__/
+
+        <FilesMatch "\.(cgi|shtml|phtml|php)$">
+                SSLOptions +StdEnvVars
+        </FilesMatch>
+
+        BrowserMatch ".*MSIE.*" \
+                nokeepalive ssl-unclean-shutdown \
+                downgrade-1.0 force-response-1.0
+
+		SSLCertificateFile /etc/apache2/__webSSLCertificateCRT__
+		SSLCertificateKeyFile /etc/apache2/__webSSLCertificateKEY__
+		SSLCertificateChainFile /etc/apache2/__webSSLCertificateIntermediate__
+		SSLCACertificateFile /etc/apache2/__webSSLCertificateIntermediate__
+
+</VirtualHost>
