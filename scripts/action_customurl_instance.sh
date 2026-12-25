@@ -31,7 +31,25 @@ export scriptdir=$(dirname $(realpath ${0}))
 templatesdir=`grep '^templatesdir=' /etc/sellyoursaas.conf | cut -d '=' -f 2`
 htdocsdir=`grep '^htdocsdir=' /etc/sellyoursaas.conf | cut -d '=' -f 2`
 phpfpm=`grep '^phpfpm=' /etc/sellyoursaas.conf | cut -d '=' -f 2`
+deploymentmode=$(grep '^deploymentmode=' /etc/sellyoursaas.conf | cut -d '=' -f 2)
+if [[ -z "$deploymentmode" ]]; then
+	deploymentmode="baremetal"
+fi
+if [[ ! "$deploymentmode" =~ ^[a-z][a-z0-9_]*$ ]]; then
+	echo "Invalid deploymentmode '$deploymentmode' in /etc/sellyoursaas.conf" 1>&2
+	exit 28
+fi
+deploylib="$scriptdir/lib/deploy_${deploymentmode}.sh"
+if [[ ! -f "$deploylib" ]]; then
+	echo "Unknown deploymentmode '$deploymentmode': library $deploylib not found" 1>&2
+	exit 28
+fi
+# Used by the sourced deployment library (Apache/PHP-FPM templates).
 phpversion=`grep '^phpversion=' /etc/sellyoursaas.conf | cut -d '=' -f 2`
+export phpversion
+# shellcheck source=scripts/lib/deploy_baremetal.sh
+# shellcheck disable=SC1091
+. "$deploylib"
 localip=`grep '^localip=' /etc/sellyoursaas.conf | cut -d '=' -f 2`
 # Not always set in /etc/sellyoursaas.conf: an empty value produces "<VirtualHost :443 :80>",
 # which apache2ctl configtest refuses, so every vhost reload fails on that server.
@@ -244,139 +262,7 @@ echo "instancedir = $instancedir"
 testorconfirm="confirm"
 
 # Create/Disable Apache virtual host
-if [[ "$mode" == "deploycustomurl" ]]; then
-
-	# Refuse to enable a vhost for a hostname already served by another enabled vhost (lock released at script exit)
-	#exec 9>/run/lock/sellyoursaas-vhost.lock
-	#flock -x 9
-	#for hostnametocheck in $customurl; do
-	#	for enabledconf in /etc/apache2/sellyoursaas-online/*.conf; do
-	#		[[ -e "$enabledconf" && "$enabledconf" != "/etc/apache2/sellyoursaas-online/$fqn.custom.conf" ]] || continue
-	#		if awk -v requested="${hostnametocheck,,}" 'tolower($1) == "servername" || tolower($1) == "serveralias" { for (i = 2; i <= NF; i++) { h = tolower($i); sub(/:[0-9]+$/, "", h); if (h == requested) found = 1 } } END { exit(found ? 0 : 1) }' "$enabledconf"; then
-	#			echo "Error: hostname $hostnametocheck is already used by the enabled virtual host $enabledconf"
-	#			exit 79
-	#		fi
-	#	done
-	#done
-
-	# Delete old custom conf file
-	export apacheconf="/etc/apache2/sellyoursaas-available/$fqn.custom.conf"
-	echo `date +'%Y-%m-%d %H:%M:%S'`" ***** Create a new apache conf $apacheconf from $vhostfile"
-
-	if [[ -s $apacheconf ]]
-	then
-		echo `date +'%Y-%m-%d %H:%M:%S'`" Apache conf $apacheconf already exists, we delete it since it may be a file from an old instance with same name"
-		rm -f $apacheconf
-	fi
-
-	echo "cat $vhostfile | sed -e 's/__webAppDomain__/$customurl/g' | \
-				  sed -e 's/__webAppAliases__/$customurl/g' | \
-				  sed -e 's/__webAppLogName__/$instancename/g' | \
-				  sed -e 's/__webSSLCertificateCRT__/$webSSLCustomCertificateCRT/g' | \
-            	  sed -e 's/__webSSLCertificateKEY__/$webSSLCustomCertificateKEY/g' | \
-            	  sed -e 's/__webSSLCertificateIntermediate__/$webSSLCustomCertificateIntermediate/g' | \
-				  sed -e 's/__webAdminEmail__/$EMAILFROM/g' | \
-				  sed -e 's/__osUsername__/$osusername/g' | \
-				  sed -e 's/__osGroupname__/$osusername/g' | \
-				  sed -e 's;__osUserPath__;$targetdir/$osusername/$dbname;g' | \
-				  sed -e 's;__VirtualHostHead__;$VIRTUALHOSTHEAD;g' | \
-				  sed -e 's;__AllowOverride__;$ALLOWOVERRIDE;g' | \
-				  sed -e 's;__IncludeFromContract__;$INCLUDEFROMCONTRACT;g' | \
-				  sed -e 's;__SELLYOURSAAS_LOGIN_FOR_SUPPORT__;$SELLYOURSAAS_LOGIN_FOR_SUPPORT;g' | \
-				  sed -e 's;#ErrorLog;$ErrorLog;g' | \
-				  sed -e 's;__webMyAccount__;$SELLYOURSAAS_ACCOUNT_URL;g' | \
-				  sed -e 's;__webAppPath__;$instancedir;g' > $apacheconf"
-		cat $vhostfile | sed -e "s/__webAppDomain__/$customurl/g" | \
-				  sed -e "s/__webAppAliases__/$customurl/g" | \
-				  sed -e "s/__webAppLogName__/$instancename/g" | \
-				  sed -e "s/__webSSLCertificateCRT__/$webSSLCustomCertificateCRT/g" | \
-            	  sed -e "s/__webSSLCertificateKEY__/$webSSLCustomCertificateKEY/g" | \
-            	  sed -e "s/__webSSLCertificateIntermediate__/$webSSLCustomCertificateIntermediate/g" | \
-				  sed -e "s/__webAdminEmail__/$EMAILFROM/g" | \
-				  sed -e "s/__osUsername__/$osusername/g" | \
-				  sed -e "s/__osGroupname__/$osusername/g" | \
-				  sed -e "s;__osUserPath__;$targetdir/$osusername/$dbname;g" | \
-				  sed -e "s;__VirtualHostHead__;$VIRTUALHOSTHEADFORSED;g" | \
-				  sed -e "s;__AllowOverride__;$ALLOWOVERRIDE;g" | \
-				  sed -e "s;__IncludeFromContract__;$INCLUDEFROMCONTRACT;g" | \
-				  sed -e "s;__SELLYOURSAAS_LOGIN_FOR_SUPPORT__;$SELLYOURSAAS_LOGIN_FOR_SUPPORT;g" | \
-				  sed -e "s;#ErrorLog;$ErrorLog;g" | \
-				  sed -e "s;__webMyAccount__;$SELLYOURSAAS_ACCOUNT_URL;g" | \
-				  sed -e "s;__webAppPath__;$instancedir;g" > $apacheconf
-	export vhostko=$?
-	echo `date +'%Y-%m-%d %H:%M:%S'`" Result of generation of file $apacheconf = $vhostko"
-
-	echo Enable conf with ln -fs /etc/apache2/sellyoursaas-available/$fqn.custom.conf /etc/apache2/sellyoursaas-online
-	ln -fs /etc/apache2/sellyoursaas-available/$fqn.custom.conf /etc/apache2/sellyoursaas-online
-
-	echo `date +'%Y-%m-%d %H:%M:%S'`" Restart apache to have the new virtual host working"
-	service apache2 reload
-	if [[ "x$?" != "x0" ]]; then
-		echo Error when running service apache2 reload
-		echo "Failed to restart apache to validate the new virtual host $apacheconf: Error when running service apache2 reload" | mail -aFrom:$EMAILFROM -s "[Alert] Pb in apache reload to enable a new website" $EMAILTO
-		sleep 1
-		exit 20
-	else
-		sleep 3
-	fi
-
-	export customcrtfolder="/home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt"
-
-	if [[ ! -d $customcrtfolder ]]; then
-		echo "Create cert directory with mkdir $customcrtfolder; chown admin:admin $customcrtfolder;"
-		mkdir $customcrtfolder; chown admin:admin $customcrtfolder;
-	fi
-
-	echo `date +'%Y-%m-%d %H:%M:%S'`" Generation of cert file for custom url"
-
-	echo certbot certonly -n -v --webroot -w $instancedir/htdocs/ -d www.$customurl
-	certbot certonly -n -v --webroot -w $instancedir/htdocs/ -d www.$customurl
-	export certko=$?
-	echo `date +'%Y-%m-%d %H:%M:%S'`" Result of generation of cert file for custom url = $certko"
-
-	if [[ "x$?" != "x0" ]]; then
-		echo Error when running certbot certonly --webroot -w $instancedir/htdocs/ -d www.$customurl
-		echo "Failed to generate custom certificate www.$customurl for virtualhost $apacheconf: certbot certonly --webroot -w $instancedir/htdocs/ -d www.$customurl" | mail -aFrom:$EMAILFROM -s "[Alert] Pb in custom certificate generation" $EMAILTO
-		sleep 1
-		exit 20
-	else
-		sleep 3
-	fi
-
-	echo `date +'%Y-%m-%d %H:%M:%S'`" Link of generated cert file for custom url"
-	echo "Link certificate for virtualhost with
-		ln -fs /etc/letsencrypt/live/www.$customurl/privkey.pem /home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$instancename.$domainname-$customurl.key
-		ln -fs /etc/letsencrypt/live/www.$customurl/cert.pem /home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$instancename.$domainname-$customurl.crt
-		ln -fs /etc/letsencrypt/live/www.$customurl/fullchain.pem /home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$instancename.$domainname-$customurl-intermediate.crt
-	"
-	ln -fs /etc/letsencrypt/live/www.$customurl/privkey.pem /home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$instancename.$domainname-$customurl.key
-	export certkeyko=$?
-	ln -fs /etc/letsencrypt/live/www.$customurl/cert.pem /home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$instancename.$domainname-$customurl.crt
-	export certcrtko=$?
-	ln -fs /etc/letsencrypt/live/www.$customurl/fullchain.pem /home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$instancename.$domainname-$customurl-intermediate.crt
-	export certinterko=$?
-
-	if [[ "x$certkeyko" != "x0" ]] || [[ "x$certcrtko" != "x0" ]] || [[ "x$certinterko" != "x0" ]]; then
-		echo Error when linking certificate with error certkeyko=$certkeyko , certcrtko=$certcrtko and certinterko=$certinterko
-		echo "Failed to linking certificate www.$customurl for virtualhost $apacheconf: certkeyko=$certkeyko , certcrtko=$certcrtko and certinterko=$certinterko" | mail -aFrom:$EMAILFROM -s "[Alert] Pb in custom certificate linking" $EMAILTO
-		sleep 1
-		exit 20
-	else
-		sleep 3
-	fi
-
-
-	echo `date +'%Y-%m-%d %H:%M:%S'`" Restart apache to have the new certificate being loaded"
-	service apache2 reload
-	if [[ "x$?" != "x0" ]]; then
-		echo Error when running service apache2 reload
-		echo "Failed to restart apache to validate the new virtual host $apacheconf: Error when running service apache2 reload" | mail -aFrom:$EMAILFROM -s "[Alert] Pb in apache reload to enable a new website" $EMAILTO
-		sleep 1
-		exit 20
-	else
-		sleep 3
-	fi
-fi
+deploy_customurl_vhost
 
 
 echo `date +'%Y-%m-%d %H:%M:%S'`" Process of action $mode of $instancename.$domainname for user $osusername finished"

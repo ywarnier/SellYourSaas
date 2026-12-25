@@ -811,6 +811,17 @@ remotebackupdir=/mnt/diskbackup
 #chrootdir=/home/jail/chroot
 #privatejailtemplatename=privatejail
 #commonjailtemplatename=commonjail
+
+# Deployment mode for per-tenant runtime (default when absent: baremetal)
+#deploymentmode=baremetal
+# Docker image used when deploymentmode=docker
+#dockerimage=
+# First host port allocated to Docker tenant containers
+#dockerportbase=20000
+# Docker network used by tenant containers
+#dockernetwork=sellyoursaas
+# Container engine command (docker or podman)
+#dockerengine=docker
 ---------------
 
 Set *masterserver* to 1, *dnsserver* and *instanceserver* to 0 on the Master server.
