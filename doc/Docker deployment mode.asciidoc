@@ -15,7 +15,7 @@ This document describes the optional Docker deployment mode for SellYourSaas Dep
 
 Docker mode is an *opt-in* per-tenant runtime for Deployment servers. The default runtime remains *baremetal* (Unix user, Apache vhost, optional PHP-FPM / jail). Existing installs are unchanged until an administrator sets `deploymentmode=docker`.
 
-This document covers host prerequisites and the hybrid architecture. Experimental deploy and undeploy wiring lives in `scripts/lib/deploy_docker.sh`. Suspend, unsuspend, rename and custom URL support is added in later changes of the Docker mode series.
+This document covers host prerequisites and the hybrid architecture. Experimental deploy, undeploy, suspend, unsuspend, rename and custom URL wiring lives in `scripts/lib/deploy_docker.sh`.
 
 See also *Documentation SellYourSaas - Deployment Servers - EN*.
 
@@ -115,3 +115,13 @@ MariaDB must accept connections from that network (bind address, user host grant
 == What stays the same
 
 DNS (BIND), shared MariaDB provisioning, cron, `cliafter`, backups, and instance/database archiving stay on the host, as in baremetal mode. Only the per-tenant web runtime and its Apache vhost change when Docker mode is enabled.
+
+== Lifecycle operations
+
+When `deploymentmode=docker`, `action_suspend_unsuspend.sh` and `action_customurl_instance.sh` use the Docker library:
+
+* *Suspend* stops the tenant container `sellyoursaas-<fqn>` and swaps the Apache vhost to `vhostHttps-docker-sellyoursaas-suspended.template`.
+* *Maintenance* (`suspendmaintenance` / `suspendredirect`) keeps the container running so the support user-agent bypass can still reach the application, and swaps the vhost to `vhostHttps-docker-sellyoursaas-maintenance.template`.
+* *Unsuspend* starts the container if it is stopped (and recreates it from the pinned image if it is missing), then restores `vhostHttps-docker-sellyoursaas.template` with the persisted localhost port from `<instancedir>/.sellyoursaas/docker-port`.
+* *Rename* updates the container name from `sellyoursaas-<oldfqn>` to `sellyoursaas-<newfqn>`, rewrites `SYMFONY_TRUSTED_HOSTS` in the tenant `.env`, and recreates the Apache vhost for the new FQN with the same persisted port. An empty custom URL removes the `.custom.conf` vhost.
+* *Custom URL* creates or removes the custom-domain reverse-proxy vhost with the persisted port and updates `SYMFONY_TRUSTED_HOSTS` when needed.

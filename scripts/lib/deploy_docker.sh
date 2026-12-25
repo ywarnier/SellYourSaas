@@ -7,7 +7,9 @@
 # Shared steps stay in the action scripts: DNS (BIND), MariaDB, cron,
 # cliafter, and instance/database archiving.
 #
-# Suspend, unsuspend, rename and custom URL are stubbed until PR 4 of 6.
+# Suspend, unsuspend, rename and custom URL swap Docker vhosts and manage the
+# tenant container lifecycle. Maintenance keeps the container running so the
+# support user-agent bypass can still reach the application.
 
 # Functions below are the public API called by the action scripts.
 # Caller scripts assign the globals used here (mode, osusername, fqn, ...).
@@ -120,6 +122,17 @@ docker_validate_tenant_identity() {
 	fi
 	if [[ -n "${customurl-}" ]] && ! docker_is_safe_token "$customurl" '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'; then
 		docker_fail "Invalid customurl for Docker deployment" 28
+	fi
+	if [[ -n "${customurl-}" && "${customurl-}" == *..* ]]; then
+		docker_fail "Invalid customurl for Docker deployment" 28
+	fi
+	if [[ "${mode-}" == "rename" && -n "${fqnold-}" && "${fqnold-}" != "-.-" ]]; then
+		if ! docker_is_safe_token "$fqnold" '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'; then
+			docker_fail "Invalid old fqn for Docker rename" 5
+		fi
+		if [[ "$fqnold" == *..* ]]; then
+			docker_fail "Invalid old fqn for Docker rename" 5
+		fi
 	fi
 }
 
@@ -341,13 +354,97 @@ docker_container_exists() {
 	"$dockerengine" inspect "$containername" >/dev/null 2>&1
 }
 
+docker_named_container_exists() {
+	local name="$1"
+	"$dockerengine" inspect "$name" >/dev/null 2>&1
+}
+
+docker_container_running() {
+	local state
+	state=$("$dockerengine" inspect -f '{{.State.Running}}' "$containername" 2>/dev/null || true)
+	[[ "$state" == "true" ]]
+}
+
 docker_stop_container() {
-	if docker_container_exists; then
-		echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Stop container $containername"
-		"$dockerengine" stop "$containername" >/dev/null || true
-	else
-		echo "Container $containername is not running"
+	if ! docker_container_exists; then
+		echo "Container $containername is not present"
+		return 0
 	fi
+	if ! docker_container_running; then
+		echo "Container $containername is already stopped"
+		return 0
+	fi
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Stop container $containername"
+	if ! "$dockerengine" stop "$containername" >/dev/null; then
+		docker_fail "Failed to stop container $containername" 28
+	fi
+}
+
+docker_start_container() {
+	if ! docker_container_exists; then
+		docker_fail "Container $containername not found" 28
+	fi
+	if docker_container_running; then
+		echo "Container $containername is already running"
+		return 0
+	fi
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Start container $containername"
+	if ! "$dockerengine" start "$containername" >/dev/null; then
+		docker_fail "Failed to start container $containername" 28
+	fi
+}
+
+docker_restart_container_if_running() {
+	if docker_container_exists && docker_container_running; then
+		echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Restart container $containername to reload tenant env"
+		if ! "$dockerengine" restart "$containername" >/dev/null; then
+			docker_fail "Failed to restart container $containername" 28
+		fi
+	fi
+}
+
+docker_ensure_container_running() {
+	if docker_container_exists; then
+		docker_start_container
+		return 0
+	fi
+	echo "$(date +'%Y-%m-%d %H:%M:%S') Container $containername is missing; recreate it from the pinned image"
+	docker_load_runtime_config 1
+	docker_ensure_network
+	docker_pull_image
+	if [[ ! -f "$instancedir/.env" ]]; then
+		docker_write_env_file
+	else
+		docker_database_endpoint
+	fi
+	docker_run_container
+}
+
+docker_rename_container() {
+	local oldname="$1"
+	local newname="$2"
+
+	if [[ "$oldname" == "$newname" ]]; then
+		return 0
+	fi
+	if docker_named_container_exists "$newname"; then
+		if docker_named_container_exists "$oldname"; then
+			docker_fail "Cannot rename container $oldname: $newname already exists" 80
+		fi
+		echo "Container $newname already exists; skip rename from $oldname"
+		containername="$newname"
+		return 0
+	fi
+	if ! docker_named_container_exists "$oldname"; then
+		echo "Container $oldname is not present; skip rename to $newname"
+		containername="$newname"
+		return 0
+	fi
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Rename container $oldname to $newname"
+	if ! "$dockerengine" rename "$oldname" "$newname"; then
+		docker_fail "Failed to rename container $oldname to $newname" 28
+	fi
+	containername="$newname"
 }
 
 docker_remove_container() {
@@ -461,10 +558,177 @@ docker_reload_apache() {
 	fi
 }
 
-docker_not_implemented() {
-	local action="$1"
-	echo "Docker deployment mode: $action is not implemented yet (planned in PR 4 of 6)" 1>&2
-	exit 29
+docker_trusted_hosts_value() {
+	local trustedhosts="$fqn"
+	if [[ -n "${customurl-}" ]]; then
+		trustedhosts="$trustedhosts,$customurl"
+	fi
+	printf '%s' "$trustedhosts"
+}
+
+docker_update_trusted_hosts() {
+	local envfile="$instancedir/.env"
+	local trustedhosts
+	local tmpfile
+	local line
+	local replaced=0
+
+	trustedhosts=$(docker_trusted_hosts_value)
+	if [[ ! -f "$envfile" ]]; then
+		docker_write_env_file
+		return 0
+	fi
+
+	tmpfile=$(mktemp)
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		if [[ "$line" == SYMFONY_TRUSTED_HOSTS=* ]]; then
+			printf 'SYMFONY_TRUSTED_HOSTS=%s\n' "$trustedhosts"
+			replaced=1
+		else
+			printf '%s\n' "$line"
+		fi
+	done < "$envfile" > "$tmpfile"
+	if (( replaced == 0 )); then
+		printf 'SYMFONY_TRUSTED_HOSTS=%s\n' "$trustedhosts" >> "$tmpfile"
+	fi
+	mv -f "$tmpfile" "$envfile"
+	chown "$osusername:$osusername" "$envfile"
+	chmod 600 "$envfile"
+	echo "$(date +'%Y-%m-%d %H:%M:%S') Updated SYMFONY_TRUSTED_HOSTS in $envfile"
+}
+
+docker_copy_custom_cert_file() {
+	local src="$1"
+	local dest="$2"
+	local fallback="$3"
+	if [[ ! -e "$dest" ]]; then
+		echo "$(date +'%Y-%m-%d %H:%M:%S') cp -pn $src to $dest"
+		cp -pn "$src" "$dest"
+		if [[ ! -e "$dest" ]]; then
+			echo "Previous cp not valid, so we create it from $fallback"
+			echo "ln -fs $fallback $dest"
+			ln -fs "$fallback" "$dest"
+		fi
+	fi
+}
+
+docker_resolve_custom_certs() {
+	local pathforcertifmaster="/home/admin/wwwroot/dolibarr_documents/sellyoursaas/crt"
+	local pathforcertiflocal="/home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt"
+
+	echo "$(date +'%Y-%m-%d %H:%M:%S') Check that SSL files for $fqn.custom exists and reuse them if present (CERTIFFORCUSTOMDOMAIN=${CERTIFFORCUSTOMDOMAIN-})"
+	if [[ "x${CERTIFFORCUSTOMDOMAIN-}" != "x" ]]; then
+		mkdir -p "$pathforcertiflocal"
+		export webCustomSSLCertificateCRT=$CERTIFFORCUSTOMDOMAIN.crt
+		export webCustomSSLCertificateKEY=$CERTIFFORCUSTOMDOMAIN.key
+		export webCustomSSLCertificateIntermediate=$CERTIFFORCUSTOMDOMAIN-intermediate.crt
+
+		docker_copy_custom_cert_file "$pathforcertifmaster/$webCustomSSLCertificateCRT" "$pathforcertiflocal/$webCustomSSLCertificateCRT" "/etc/apache2/$webSSLCertificateCRT"
+		docker_copy_custom_cert_file "$pathforcertifmaster/$webCustomSSLCertificateKEY" "$pathforcertiflocal/$webCustomSSLCertificateKEY" "/etc/apache2/$webSSLCertificateKEY"
+		docker_copy_custom_cert_file "$pathforcertifmaster/$webCustomSSLCertificateIntermediate" "$pathforcertiflocal/$webCustomSSLCertificateIntermediate" "/etc/apache2/$webSSLCertificateIntermediate"
+
+		echo "$(date +'%Y-%m-%d %H:%M:%S') chown -R admin:www-data $pathforcertiflocal/"
+		chown -R admin:www-data "$pathforcertiflocal/" || true
+
+		if [[ -e "$pathforcertiflocal/$webCustomSSLCertificateCRT" && ! -e "/etc/apache2/$webCustomSSLCertificateCRT" ]]; then
+			ln -fs "$pathforcertiflocal/$webCustomSSLCertificateCRT" "/etc/apache2/$webCustomSSLCertificateCRT"
+		fi
+		if [[ -e "$pathforcertiflocal/$webCustomSSLCertificateKEY" && ! -e "/etc/apache2/$webCustomSSLCertificateKEY" ]]; then
+			ln -fs "$pathforcertiflocal/$webCustomSSLCertificateKEY" "/etc/apache2/$webCustomSSLCertificateKEY"
+		fi
+		if [[ -e "$pathforcertiflocal/$webCustomSSLCertificateIntermediate" && ! -e "/etc/apache2/$webCustomSSLCertificateIntermediate" ]]; then
+			ln -fs "$pathforcertiflocal/$webCustomSSLCertificateIntermediate" "/etc/apache2/$webCustomSSLCertificateIntermediate"
+		fi
+	elif [[ ! -e "/home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$fqn-custom.crt" ]]; then
+		export webCustomSSLCertificateCRT="/etc/apache2/$webSSLCertificateCRT"
+		export webCustomSSLCertificateKEY="/etc/apache2/$webSSLCertificateKEY"
+		export webCustomSSLCertificateIntermediate="/etc/apache2/$webSSLCertificateIntermediate"
+		export CERTIFFORCUSTOMDOMAIN="with.sellyoursaas.com"
+	else
+		export webCustomSSLCertificateCRT=/home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$fqn-custom.crt
+		export webCustomSSLCertificateKEY=/home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$fqn-custom.key
+		export webCustomSSLCertificateIntermediate=/home/admin/wwwroot/dolibarr_documents/sellyoursaas_local/crt/$fqn-custom-intermediate.crt
+		export CERTIFFORCUSTOMDOMAIN="$fqn-custom"
+	fi
+	echo "We will use the certificate file webCustomSSLCertificateCRT=$webCustomSSLCertificateCRT (CERTIFFORCUSTOMDOMAIN=$CERTIFFORCUSTOMDOMAIN)"
+}
+
+docker_write_vhost() {
+	local template="$1"
+	local dest="$2"
+	local servername="$3"
+	local aliases="$4"
+	local certcrt="$5"
+	local certkey="$6"
+	local certintermediate="$7"
+
+	if [[ -s "$dest" ]]; then
+		echo "$(date +'%Y-%m-%d %H:%M:%S') Apache conf $dest already exists, we delete it since it may be a file from an old instance with same name"
+		rm -f "$dest"
+	fi
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Create apache conf $dest from $template"
+	docker_sed_vhost "$template" "$dest" "$servername" "$aliases" "$certcrt" "$certkey" "$certintermediate"
+}
+
+docker_enable_vhost() {
+	local conffile="$1"
+	echo "Enable conf with ln -fs /etc/apache2/sellyoursaas-available/$conffile /etc/apache2/sellyoursaas-online"
+	ln -fs "/etc/apache2/sellyoursaas-available/$conffile" /etc/apache2/sellyoursaas-online
+}
+
+docker_install_standard_vhost() {
+	local template="$1"
+	docker_write_vhost "$template" "/etc/apache2/sellyoursaas-available/$fqn.conf" "$instancename.$domainname" "$instancename.$domainname" "$webSSLCertificateCRT" "$webSSLCertificateKEY" "$webSSLCertificateIntermediate"
+	docker_enable_vhost "$fqn.conf"
+}
+
+docker_install_custom_vhost() {
+	local template="$1"
+	local certcrt="$2"
+	local certkey="$3"
+	local certintermediate="$4"
+
+	rm -f "/etc/apache2/sellyoursaas-available/$fqn.custom.conf"
+	rm -f "/etc/apache2/sellyoursaas-online/$fqn.custom.conf"
+	docker_write_vhost "$template" "/etc/apache2/sellyoursaas-available/$fqn.custom.conf" "$customurl" "$customurl" "$certcrt" "$certkey" "$certintermediate"
+	docker_enable_vhost "$fqn.custom.conf"
+}
+
+docker_install_custom_vhost_if_needed() {
+	local template="$1"
+	if [[ -z "${customurl-}" ]]; then
+		rm -f "/etc/apache2/sellyoursaas-available/$fqn.custom.conf"
+		rm -f "/etc/apache2/sellyoursaas-online/$fqn.custom.conf"
+		return 0
+	fi
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Create apache custom conf for $customurl from $template"
+	docker_resolve_custom_certs
+	docker_install_custom_vhost "$template" "$webCustomSSLCertificateCRT" "$webCustomSSLCertificateKEY" "$webCustomSSLCertificateIntermediate"
+}
+
+docker_remove_vhosts_for_fqn() {
+	local hostfqn="$1"
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Remove apache conf for $hostfqn"
+	rm -f "/etc/apache2/sellyoursaas-online/$hostfqn.conf"
+	rm -f "/etc/apache2/sellyoursaas-online/$hostfqn.custom.conf"
+	rm -f /etc/apache2/sellyoursaas-online/"$hostfqn".website*.conf
+	rm -f "/etc/apache2/sellyoursaas-available/$hostfqn.conf"
+	rm -f "/etc/apache2/sellyoursaas-available/$hostfqn.custom.conf"
+}
+
+docker_disable_website_vhosts() {
+	echo "Remove virtual host for possible virtual host for web sites"
+	rm -f /etc/apache2/sellyoursaas-online/"$fqn".website-*.conf
+}
+
+docker_restore_website_vhosts() {
+	local fic
+	echo "Check if we have to enable virtual host for web sites"
+	for fic in /etc/apache2/sellyoursaas-available/"$fqn".website-*.conf; do
+		[[ -e "$fic" ]] || continue
+		echo "Enable conf with ln -fs $fic /etc/apache2/sellyoursaas-online"
+		ln -fs "$fic" /etc/apache2/sellyoursaas-online
+	done
 }
 
 # Public API -----------------------------------------------------------------
@@ -876,24 +1140,122 @@ fi
 
 deploy_rename_vhost() {
 if [[ "$mode" == "rename" ]]; then
-	docker_not_implemented "rename"
+	local oldcontainer
+	local renamed=0
+
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Rename instance in $targetdir/$osusername/$dbname"
+
+	docker_prepare_runtime 0
+	docker_load_persisted_port
+	mkdir -p "$instancedir"
+
+	if [[ "$fqnold" != "-.-" ]] && [[ "$fqn" != "$fqnold" ]]; then
+		echo "$(date +'%Y-%m-%d %H:%M:%S') ***** For instance in $targetdir/$osusername/$dbname, check if new virtual host $fqn exists"
+		if [[ -f "/etc/apache2/sellyoursaas-online/$fqn.conf" ]]; then
+			echo "Error failed to rename. New name is already used (found file /etc/apache2/sellyoursaas-online/$fqn.conf)."
+			exit 80
+		fi
+		oldcontainer="sellyoursaas-$fqnold"
+		docker_rename_container "$oldcontainer" "$containername"
+		renamed=1
+	fi
+
+	docker_update_trusted_hosts
+	docker_restart_container_if_running
+
+	docker_install_standard_vhost "$vhostfile"
+	docker_install_custom_vhost_if_needed "$vhostfile"
+
+	docker_reload_apache "Failed to rename instance $instancename.$domainname"
+
+	if (( renamed == 1 )); then
+		echo "$(date +'%Y-%m-%d %H:%M:%S') ***** For instance in $targetdir/$osusername/$dbname, delete old virtual name $fqnold"
+		if [[ -f "/etc/apache2/sellyoursaas-online/$fqnold.conf" || -L "/etc/apache2/sellyoursaas-online/$fqnold.conf" ]]; then
+			docker_remove_vhosts_for_fqn "$fqnold"
+			docker_reload_apache "Failed to delete virtual host with old name instance $instancenameold.$domainnameold"
+		else
+			echo "Virtual host /etc/apache2/sellyoursaas-online/$fqnold.conf seems already disabled"
+			docker_remove_vhosts_for_fqn "$fqnold"
+		fi
+	fi
 fi
 }
 
 deploy_suspend_vhost() {
+# Suspend
+# 'suspend' = change virtual host with a page with a message 'Suspended' and disable cron
+# 'suspendmaintenance' = change virtual host with a page with a message 'Offline' and keep cron alive
+# 'suspendredirect' = change virtual host with a page with a message 'Offline', will also update the DNS entry
+
 if [[ "$mode" == "suspend" || "$mode" == "suspendmaintenance" || "$mode" == "suspendredirect" ]]; then
-	docker_not_implemented "suspend"
+	local vhostfiletouse
+
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Suspend instance in $targetdir/$osusername/$dbname"
+
+	docker_prepare_runtime 0
+	docker_load_persisted_port
+
+	vhostfiletouse="$vhostfilesuspended"
+	if [[ "$mode" == "suspendmaintenance" || "$mode" == "suspendredirect" ]]; then
+		vhostfiletouse="$vhostfilemaintenance"
+	fi
+
+	if [[ "$mode" == "suspend" ]]; then
+		docker_stop_container
+	else
+		# Maintenance still reverse-proxies support traffic to the tenant container.
+		docker_ensure_container_running
+	fi
+
+	docker_install_standard_vhost "$vhostfiletouse"
+	docker_install_custom_vhost_if_needed "$vhostfiletouse"
+	docker_disable_website_vhosts
+	docker_reload_apache "Failed to suspend instance $instancename.$domainname"
 fi
 }
 
 deploy_unsuspend_vhost() {
+# Unsuspend. Can also be used to force recreation of Virtual host.
+
 if [[ "$mode" == "unsuspend" ]]; then
-	docker_not_implemented "unsuspend"
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Unsuspend instance in $targetdir/$osusername/$dbname"
+
+	docker_prepare_runtime 0
+	docker_load_persisted_port
+	docker_ensure_container_running
+
+	docker_install_standard_vhost "$vhostfile"
+	docker_install_custom_vhost_if_needed "$vhostfile"
+	docker_restore_website_vhosts
+	docker_reload_apache "Failed to unsuspend instance $instancename.$domainname"
 fi
 }
 
 deploy_customurl_vhost() {
+# Create/Disable Apache virtual host
 if [[ "$mode" == "deploycustomurl" ]]; then
-	docker_not_implemented "customurl"
+	docker_prepare_runtime 0
+	docker_load_persisted_port
+
+	if [[ -z "${customurl-}" ]]; then
+		echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Remove apache custom conf for $fqn"
+		rm -f "/etc/apache2/sellyoursaas-available/$fqn.custom.conf"
+		rm -f "/etc/apache2/sellyoursaas-online/$fqn.custom.conf"
+		docker_update_trusted_hosts
+		docker_restart_container_if_running
+		docker_reload_apache "Failed to remove custom URL for instance $instancename.$domainname"
+		return 0
+	fi
+
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Create a new apache conf /etc/apache2/sellyoursaas-available/$fqn.custom.conf from $vhostfile"
+	if [[ -n "${webSSLCustomCertificateCRT-}" ]]; then
+		docker_install_custom_vhost "$vhostfile" "$webSSLCustomCertificateCRT" "$webSSLCustomCertificateKEY" "$webSSLCustomCertificateIntermediate"
+	else
+		docker_install_custom_vhost_if_needed "$vhostfile"
+	fi
+
+	docker_update_trusted_hosts
+	docker_restart_container_if_running
+	docker_reload_apache "Failed to deploy custom URL for instance $instancename.$domainname"
 fi
 }
