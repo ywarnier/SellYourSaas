@@ -15,7 +15,7 @@ This document describes the optional Docker deployment mode for SellYourSaas Dep
 
 Docker mode is an *opt-in* per-tenant runtime for Deployment servers. The default runtime remains *baremetal* (Unix user, Apache vhost, optional PHP-FPM / jail). Existing installs are unchanged until an administrator sets `deploymentmode=docker`.
 
-This document covers host prerequisites and the hybrid architecture. Experimental deploy, undeploy, suspend, unsuspend, rename, custom URL and upgrade wiring lives in `scripts/lib/deploy_docker.sh`.
+This document covers host prerequisites, the hybrid architecture, and the full tenant lifecycle implemented by `scripts/lib/deploy_docker.sh`: deploy, undeploy, suspend, maintenance, rename, custom URL, upgrade, backup/restore, mail relay, health status, security notes, and migration from a baremetal Deployment server.
 
 See also *Documentation SellYourSaas - Deployment Servers - EN*.
 
@@ -41,6 +41,8 @@ In `/etc/sellyoursaas.conf` on the Deployment server:
 #dockerupgradecmd=
 # Seconds to wait for tenant container health/readiness after upgrade
 #dockerreadytimeout=60
+# Optional SMTP relay for Docker tenants (smtp://... DSN or host[:port])
+#dockermailrelay=
 ---------------
 
 * When `deploymentmode` is absent or set to `baremetal`, scripts keep the current baremetal behavior.
@@ -51,6 +53,7 @@ In `/etc/sellyoursaas.conf` on the Deployment server:
 * `dockerengine` is `docker` or `podman`.
 * `dockerupgradecmd` is an optional command run inside the tenant container after a Docker upgrade (for example `chamilo-exec bin/console doctrine:migrations:migrate --no-interaction`). When the key is absent, the migration step is skipped.
 * `dockerreadytimeout` is how many seconds to wait for container health or HTTP readiness after an upgrade (default `60`).
+* `dockermailrelay` is optional. When set, deploy and upgrade write mail settings into the tenant `.env` (see <<mail_relay>>). When absent, Docker mode does not change mail configuration, and baremetal installs stay unchanged.
 
 <<<<
 
@@ -115,12 +118,24 @@ MariaDB must accept connections from that network (bind address, user host grant
 * Build images from a maintained Dockerfile for the SaaS application. Example starting point: https://github.com/chamilo/docker-chamilo[`chamilo/docker-chamilo`].
 * Pin the image in `dockerimage=` (immutable tag or digest). Do not use a floating `latest` tag in production.
 * The Deployment server must be able to authenticate to the registry and pull the pinned image.
+* The image should run the web process as a non-root user whose UID can write the bind-mounted tenant directory (see <<security_notes>>).
 
 <<<<
 
 == What stays the same
 
 DNS (BIND), shared MariaDB provisioning, cron, `cliafter`, backups, and instance/database archiving stay on the host, as in baremetal mode. Only the per-tenant web runtime and its Apache vhost change when Docker mode is enabled.
+
+The `osu*` user and `<targetdir>/<osu>/<dbn>` layout are kept so existing backup, disk-usage, and archive tools continue to find tenant files. Jailkit is skipped in Docker mode.
+
+== Deploy and undeploy
+
+When `deploymentmode=docker`, `action_deploy_undeploy.sh` uses `scripts/lib/deploy_docker.sh`:
+
+* *Deploy / deployall* creates the `osu*` user and instance directory when needed, pulls the pinned `dockerimage`, allocates a deterministic localhost port and persists it in `<instancedir>/.sellyoursaas/docker-port`, writes a `chmod 600` tenant `.env` (`DATABASE_*`, `APP_SECRET`, `APP_ENV=prod`, `TRUSTED_PROXIES`, `SYMFONY_TRUSTED_HOSTS`, and mail relay keys when `dockermailrelay` is set), starts `sellyoursaas-<fqn>` on `dockernetwork` with labels, bind-mount `<targetdir>/<osu>/<dbn>`, and `-p 127.0.0.1:<port>:80`, then renders the Docker reverse-proxy vhost.
+* *Undeploy / undeployall* stops and removes `sellyoursaas-<fqn>`, removes the Apache vhost, and reloads Apache. Instance and database archiving stay in the shared action script.
+
+Application sources live in the image. The host directory remains the bind-mounted tenant volume.
 
 == Lifecycle operations
 
@@ -131,8 +146,88 @@ When `deploymentmode=docker`, `action_suspend_unsuspend.sh`, `action_customurl_i
 * *Unsuspend* starts the container if it is stopped (and recreates it from the pinned image if it is missing), then restores `vhostHttps-docker-sellyoursaas.template` with the persisted localhost port from `<instancedir>/.sellyoursaas/docker-port`.
 * *Rename* updates the container name from `sellyoursaas-<oldfqn>` to `sellyoursaas-<newfqn>`, rewrites `SYMFONY_TRUSTED_HOSTS` in the tenant `.env`, and recreates the Apache vhost for the new FQN with the same persisted port. An empty custom URL removes the `.custom.conf` vhost.
 * *Custom URL* creates or removes the custom-domain reverse-proxy vhost with the persisted port and updates `SYMFONY_TRUSTED_HOSTS` when needed.
-* *Upgrade* (`action_upgrade_instance.sh`) pulls the pinned `dockerimage`, stops and removes `sellyoursaas-<fqn>`, recreates the container with the same persisted port, `.env`, network, labels and bind mount, waits for health or HTTP readiness, then runs `dockerupgradecmd` when that key is set.
+* *Upgrade* (`action_upgrade_instance.sh`) pulls the pinned `dockerimage`, stops and removes `sellyoursaas-<fqn>`, recreates the container with the same persisted port, `.env`, network, labels and bind mount, waits for health or HTTP readiness, then runs `dockerupgradecmd` when that key is set. Docker upgrade does not look for Dolibarr `documents/install.lock`.
 
 == Backup and restore
 
 File backup and restore keep using the bind-mounted directory `<targetdir>/<osu>/<dbn>`. In Docker mode they do not require a Dolibarr `htdocs` tree. Restore leaves the live tenant `.env` and `.sellyoursaas` runtime files in place, restores bind-mount permissions, and restarts `sellyoursaas-<fqn>` after a confirmed restore so the container reloads the restored files.
+
+[[mail_relay]]
+== Mail relay
+
+Baremetal tenants send mail through the host PHP `mail()` / `sendmail` path. `scripts/phpsendmail.php` keys daily quotas on the Linux UID of the process that invoked it. Inside a tenant container that UID is the container web user, not the host `osu*` account, so UID-based quotas cannot identify the tenant.
+
+Set optional `dockermailrelay=` on the Docker Deployment server so each tenant `.env` receives an application mail relay instead:
+
+* A Symfony-style DSN, for example `dockermailrelay=smtp://smtp.example.com:587` or `dockermailrelay=smtps://user:pass@smtp.example.com:465`. Deploy writes `MAILER_DSN` and, when the DSN is SMTP, also `SMTP_HOST` / `SMTP_PORT`.
+* A host relay, for example `dockermailrelay=smtp.example.com` or `dockermailrelay=127.0.0.1:25`. Deploy writes `MAILER_DSN=smtp://<host>:<port>` plus `SMTP_HOST` and `SMTP_PORT`.
+
+When `dockermailrelay` is absent, Docker deploy does not write those keys. Baremetal mode never reads this key.
+
+The tenant image must honor `MAILER_DSN` or the `SMTP_*` variables. Point the relay at a host or service that can enforce per-tenant sending policy; do not rely on `phpsendmail.php` UID quotas for containerized tenants.
+
+== Container health and status
+
+`tenant_status` in `scripts/lib/deploy_docker.sh` inspects `sellyoursaas-<fqn>` and prints:
+
+* `container=` the container name
+* `exists=` `true` or `false`
+* `running=` `true` or `false`
+* `health=` the engine health value, or `none` when the image has no health check
+* `status=` the engine state (`running`, `exited`, `missing`, ...)
+
+The helper returns success when the container is running and not `unhealthy`. Docker status does not require Dolibarr `documents/install.lock`. Upgrade uses the same helper after readiness wait.
+
+Example (as root, after sourcing the library and setting `fqn`):
+
+[source,bash]
+---------------
+fqn=myinstance.withX.example.com
+. /home/admin/wwwroot/dolibarr/htdocs/custom/sellyoursaas/scripts/lib/deploy_docker.sh
+tenant_status
+---------------
+
+[[security_notes]]
+== Security notes
+
+* Keep `deploymentmode` unset or `baremetal` on servers that should not run containers.
+* Tenant containers must not run as root. Align the image web-user UID with write access on the bind-mounted `<targetdir>/<osu>/<dbn>` directory. Docker deploy currently makes that directory writable by the container user (`chmod a+rwX`) while the host `osu*` account remains the owner.
+* Never mount the Docker (or Podman) socket into a tenant container. `deploy_docker.sh` bind-mounts only the tenant directory and publishes HTTP on `127.0.0.1`.
+* Do not publish tenant ports on a public interface. Host Apache is the TLS endpoint.
+* Pin `dockerimage` to an immutable tag or digest. Reject `latest`.
+* Keep the tenant `.env` at mode `600` and owned by the `osu*` account.
+* Restrict registry credentials and the container engine to the deployment account that already runs the action scripts as root.
+
+== Migrate a baremetal tenant to a Docker-mode server
+
+Use the existing master move tools. The destination Deployment server must already run `deploymentmode=docker` with the prerequisites above.
+
+. On the Docker Deployment server, set `deploymentmode=docker`, `dockerimage`, and the other Docker keys. Confirm the engine, Apache proxy modules, `dockernetwork`, registry pull, and optional `dockermailrelay`.
+. From the *master* server, as the `admin` account, dry-run the move with `scripts/master_move_instance.php`:
++
+[source,bash]
+---------------
+php master_move_instance.php oldinstance.withX.example.com newinstance.withY.example.com test
+---------------
++
+. Run the real move with `confirmmaintenance` or `confirmredirect`. The script deploys the destination instance (Docker mode creates the container and reverse-proxy vhost), copies files and the database, then suspends or redirects the old instance.
+. If the application uses document-archive automigration, the remote agent still runs `scripts/action_migrate_instance.sh` to extract the archive into `<targetdir>/<osu>/<dbn>`. That directory is the Docker bind mount, so extracted files become visible inside the container.
+. After the move, check the destination tenant:
++
+[source,bash]
+---------------
+fqn=newinstance.withY.example.com
+. /home/admin/wwwroot/dolibarr/htdocs/custom/sellyoursaas/scripts/lib/deploy_docker.sh
+tenant_status
+---------------
++
+. Confirm the application URL, database connectivity, and outbound mail through `dockermailrelay` when that key is set.
+
+Notes for this migration path:
+
+* `master_move_instance.php` requires the old and new instance domains to differ. A rename on the same server is a separate action.
+* Docker mode expects the application runtime to come from `dockerimage`. Files copied into the bind mount must match what that image reads (for example Chamilo data under the mounted volume). A Dolibarr `htdocs` tree copied from a baremetal tenant is not executed by a non-Dolibarr image.
+* Refresh and status operations in Docker mode must not require Dolibarr `documents/install.lock`. Backup and restore already treat that layout as optional.
+* Keep the source baremetal server unchanged until the destination tenant is verified. The move script can leave the old instance in maintenance or redirect.
+
+To move several instances, use `scripts/master_move_several_instances.php`, which calls `master_move_instance.php` for each qualified contract.

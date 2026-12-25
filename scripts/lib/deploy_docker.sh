@@ -11,6 +11,11 @@
 # Suspend, unsuspend, rename and custom URL swap Docker vhosts and manage the
 # tenant container lifecycle. Maintenance keeps the container running so the
 # support user-agent bypass can still reach the application.
+#
+# Optional dockermailrelay= writes MAILER_DSN (and SMTP_HOST/SMTP_PORT when the
+# relay is a host) into the tenant .env so mail does not depend on phpsendmail
+# UID quotas. tenant_status reports container running/health for
+# sellyoursaas-<fqn> and does not require Dolibarr documents/install.lock.
 
 # Functions below are the public API called by the action scripts.
 # Caller scripts assign the globals used here (mode, osusername, fqn, ...).
@@ -317,6 +322,110 @@ docker_existing_app_secret() {
 	fi
 }
 
+docker_load_mail_relay() {
+	local rest
+	local hostport
+	local host
+	local port
+
+	dockermailrelay=$(docker_conf_get dockermailrelay "")
+	dockermailerdns=""
+	docker_smtphost=""
+	docker_smtpport=""
+
+	if [[ -z "$dockermailrelay" ]]; then
+		return 0
+	fi
+	if docker_has_newline "$dockermailrelay" || [[ "$dockermailrelay" =~ [[:space:]] ]]; then
+		docker_fail "dockermailrelay contains invalid whitespace" 28
+	fi
+	if ! docker_is_safe_token "$dockermailrelay" '^[A-Za-z0-9._:/@%+=,?&-]+$'; then
+		docker_fail "Invalid dockermailrelay value in /etc/sellyoursaas.conf" 28
+	fi
+
+	if [[ "$dockermailrelay" == smtp://* || "$dockermailrelay" == smtps://* ]]; then
+		dockermailerdns="$dockermailrelay"
+		rest="${dockermailrelay#*://}"
+		rest="${rest%%\?*}"
+		hostport="${rest##*@}"
+		host="${hostport%%:*}"
+		if [[ "$hostport" == *:* ]]; then
+			port="${hostport##*:}"
+		elif [[ "$dockermailrelay" == smtps://* ]]; then
+			port="465"
+		else
+			port="25"
+		fi
+		if ! docker_is_safe_token "$host" '^[A-Za-z0-9._-]+$' || ! docker_is_safe_token "$port" '^[0-9]+$' || (( port < 1 || port > 65535 )); then
+			docker_fail "Invalid dockermailrelay SMTP endpoint in /etc/sellyoursaas.conf" 28
+		fi
+		docker_smtphost="$host"
+		docker_smtpport="$port"
+		return 0
+	fi
+
+	if [[ "$dockermailrelay" == sendmail://* || "$dockermailrelay" == native://* ]]; then
+		dockermailerdns="$dockermailrelay"
+		return 0
+	fi
+
+	if [[ "$dockermailrelay" == *://* ]]; then
+		docker_fail "dockermailrelay DSN must use smtp, smtps, sendmail or native" 28
+	fi
+
+	host="$dockermailrelay"
+	port="25"
+	if [[ "$dockermailrelay" == *:* ]]; then
+		host="${dockermailrelay%%:*}"
+		port="${dockermailrelay##*:}"
+	fi
+	if ! docker_is_safe_token "$host" '^[A-Za-z0-9._-]+$' || ! docker_is_safe_token "$port" '^[0-9]+$' || (( port < 1 || port > 65535 )); then
+		docker_fail "Invalid dockermailrelay host relay in /etc/sellyoursaas.conf" 28
+	fi
+	docker_smtphost="$host"
+	docker_smtpport="$port"
+	dockermailerdns="smtp://${host}:${port}"
+}
+
+docker_append_mail_env() {
+	if [[ -z "${dockermailerdns-}" ]]; then
+		return 0
+	fi
+	printf 'MAILER_DSN=%s\n' "$dockermailerdns"
+	if [[ -n "${docker_smtphost-}" ]]; then
+		printf 'SMTP_HOST=%s\n' "$docker_smtphost"
+		printf 'SMTP_PORT=%s\n' "$docker_smtpport"
+	fi
+}
+
+docker_sync_mail_relay_env() {
+	local envfile="$instancedir/.env"
+	local tmpfile
+	local line
+
+	docker_load_mail_relay
+	if [[ -z "${dockermailrelay-}" ]]; then
+		return 0
+	fi
+	if [[ ! -f "$envfile" ]]; then
+		docker_write_env_file
+		return 0
+	fi
+
+	tmpfile=$(mktemp)
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		if [[ "$line" == MAILER_DSN=* || "$line" == SMTP_HOST=* || "$line" == SMTP_PORT=* ]]; then
+			continue
+		fi
+		printf '%s\n' "$line"
+	done < "$envfile" > "$tmpfile"
+	docker_append_mail_env >> "$tmpfile"
+	mv -f "$tmpfile" "$envfile"
+	chown "$osusername:$osusername" "$envfile"
+	chmod 600 "$envfile"
+	echo "$(date +'%Y-%m-%d %H:%M:%S') Updated mail relay settings in $envfile"
+}
+
 docker_write_env_file() {
 	local envfile="$instancedir/.env"
 	local appsecret
@@ -324,6 +433,7 @@ docker_write_env_file() {
 	local tmpfile
 
 	docker_database_endpoint
+	docker_load_mail_relay
 	appsecret=$(docker_existing_app_secret)
 	if [[ -z "$appsecret" ]]; then
 		appsecret=$(docker_generate_app_secret)
@@ -344,6 +454,7 @@ docker_write_env_file() {
 		printf 'DATABASE_PASSWORD=%s\n' "$dbpassword"
 		printf 'TRUSTED_PROXIES=%s\n' "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 		printf 'SYMFONY_TRUSTED_HOSTS=%s\n' "$trustedhosts"
+		docker_append_mail_env
 	} > "$tmpfile"
 	mv -f "$tmpfile" "$envfile"
 	chown "$osusername:$osusername" "$envfile"
@@ -1338,9 +1449,64 @@ if [[ "$mode" == "upgrade" ]]; then
 		docker_write_env_file
 	else
 		docker_database_endpoint
+		docker_sync_mail_relay_env
 	fi
 	docker_run_container
 	docker_wait_ready
 	docker_run_upgrade_cmd
+	# Docker tenants are not required to provide Dolibarr documents/install.lock.
+	tenant_status || docker_fail "Container $containername is not healthy after upgrade" 28
 fi
+}
+
+tenant_status() {
+# Inspect running/health status of sellyoursaas-<fqn>.
+# Missing Dolibarr documents/install.lock is ignored: that path is not required in Docker mode.
+
+	local running=""
+	local health=""
+	local status=""
+	local exists="false"
+
+	dockerengine=$(docker_conf_get dockerengine "docker")
+	if [[ "$dockerengine" != "docker" && "$dockerengine" != "podman" ]]; then
+		docker_fail "dockerengine must be docker or podman" 28
+	fi
+	if ! command -v "$dockerengine" >/dev/null 2>&1; then
+		docker_fail "Container engine '$dockerengine' was not found in PATH" 28
+	fi
+	if ! docker_is_safe_token "${fqn-}" '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'; then
+		docker_fail "Invalid fqn for Docker status" 5
+	fi
+	if [[ "${fqn-}" == *..* ]]; then
+		docker_fail "Invalid fqn for Docker status" 5
+	fi
+	containername=$(docker_container_name)
+
+	if docker_container_exists; then
+		exists="true"
+		running=$("$dockerengine" inspect -f '{{.State.Running}}' "$containername" 2>/dev/null || true)
+		health=$("$dockerengine" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$containername" 2>/dev/null || true)
+		status=$("$dockerengine" inspect -f '{{.State.Status}}' "$containername" 2>/dev/null || true)
+	fi
+	if [[ -z "$running" ]]; then
+		running="false"
+	fi
+	if [[ -z "$health" ]]; then
+		health="none"
+	fi
+	if [[ -z "$status" ]]; then
+		status="missing"
+	fi
+
+	echo "container=$containername"
+	echo "exists=$exists"
+	echo "running=$running"
+	echo "health=$health"
+	echo "status=$status"
+
+	if [[ "$exists" != "true" || "$running" != "true" || "$health" == "unhealthy" ]]; then
+		return 1
+	fi
+	return 0
 }

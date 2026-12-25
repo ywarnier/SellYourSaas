@@ -483,6 +483,8 @@ remotebackupdir=/mnt/diskbackup
 #dockerupgradecmd=
 # Seconds to wait for tenant container health/readiness after upgrade
 #dockerreadytimeout=60
+# Optional SMTP relay for Docker tenants (smtp://... DSN or host[:port])
+#dockermailrelay=
 ---------------
 
 Set *masterserver*, *dnsserver* and *instanceserver* to 0

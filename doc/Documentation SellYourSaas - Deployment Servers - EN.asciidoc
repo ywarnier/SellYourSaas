@@ -879,6 +879,8 @@ remotebackupdir=/mnt/diskbackup
 #dockerupgradecmd=
 # Seconds to wait for tenant container health/readiness after upgrade
 #dockerreadytimeout=60
+# Optional SMTP relay for Docker tenants (smtp://... DSN or host[:port])
+#dockermailrelay=
 ---------------
 
 Set *masterserver* to 0, *dnsserver* and *instanceserver* to 1 on Deployment servers.
@@ -3598,7 +3600,7 @@ vi /var/log/datadog/agent.log
 
 Docker mode is opt-in via `deploymentmode=docker` in `/etc/sellyoursaas.conf`. When the key is absent, the Deployment server stays in `baremetal` mode with no change for existing installs.
 
-Host prerequisites, the hybrid architecture (shared MariaDB, host Apache TLS reverse proxy, bind-mounted instance directory), and the Docker Apache vhost templates are described in link:Docker deployment mode.asciidoc[Docker deployment mode].
+Host prerequisites, the hybrid architecture (shared MariaDB, host Apache TLS reverse proxy, bind-mounted instance directory), the Docker Apache vhost templates, the full tenant lifecycle, mail relay, backup/restore, security notes and the baremetal-to-Docker migration guide are described in link:Docker deployment mode.asciidoc[Docker deployment mode].
 
 <<<<
 

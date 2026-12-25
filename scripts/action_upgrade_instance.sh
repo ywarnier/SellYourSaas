@@ -275,6 +275,7 @@ testorconfirm="confirm"
 if [[ "$mode" == "upgrade" ]];then
 	echo `date +'%Y-%m-%d %H:%M:%S'`" ***** upgrade instance"
 	if [[ "$deploymentmode" == "docker" ]]; then
+		# Docker upgrade recreates the container and does not use Dolibarr documents/install.lock.
 		tenant_upgrade
 	else
 	if [ $lastversiondolibarrinstance -lt 4 ]
