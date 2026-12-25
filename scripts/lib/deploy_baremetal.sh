@@ -1,8 +1,9 @@
 #!/bin/bash
 #
 # Baremetal per-tenant runtime and provisioning helpers.
-# Sourced by action_deploy_undeploy.sh, action_suspend_unsuspend.sh and
-# action_customurl_instance.sh when deploymentmode=baremetal (the default).
+# Sourced by action_deploy_undeploy.sh, action_suspend_unsuspend.sh,
+# action_customurl_instance.sh and action_upgrade_instance.sh when
+# deploymentmode=baremetal (the default).
 #
 # Shared steps stay in the action scripts: DNS (BIND), MariaDB, cron,
 # cliafter, and instance/database archiving.

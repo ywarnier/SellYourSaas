@@ -479,6 +479,10 @@ remotebackupdir=/mnt/diskbackup
 #dockernetwork=sellyoursaas
 # Container engine command (docker or podman)
 #dockerengine=docker
+# Optional post-upgrade command executed inside the tenant container
+#dockerupgradecmd=
+# Seconds to wait for tenant container health/readiness after upgrade
+#dockerreadytimeout=60
 ---------------
 
 Set *masterserver*, *dnsserver* and *instanceserver* to 0

@@ -164,6 +164,7 @@ $backuprsyncdayfrequency=1;	// Default value is an rsync every 1 day.
 $backupdumpdayfrequency=1;	// Default value is a sql dump every 1 day.
 $master_unique_id = '';
 $instanceserver = '';
+$deploymentmode = 'baremetal';
 $fp = @fopen('/etc/sellyoursaas.conf', 'r');
 // Add each line to an array
 if ($fp) {
@@ -212,10 +213,16 @@ if ($fp) {
 		if ($tmpline[0] == 'master_unique_id') {
 			$master_unique_id = dol_string_nospecial($tmpline[1]);
 		}
+		if ($tmpline[0] == 'deploymentmode') {
+			$deploymentmode = preg_replace('/[^a-z0-9_]/', '', $tmpline[1]);
+		}
 	}
 } else {
 	print "Failed to open /etc/sellyoursaas.conf file\n";
 	exit(-1);
+}
+if (empty($deploymentmode)) {
+	$deploymentmode = 'baremetal';
 }
 
 if (empty($dolibarrdir)) {
@@ -364,6 +371,10 @@ $server=($object->deployment_host ? $object->deployment_host : $object->array_op
 if (empty($login) || empty($dirdb)) {
 	print "Error: properties for instance ".$instance." are not registered completely (missing at least login or database name).\n";
 	exit(-5);
+}
+
+if ($deploymentmode == 'docker') {
+	print "Docker mode: backup bind-mounted tenant directory ".$sourcedir." (Dolibarr htdocs layout is not required)\n";
 }
 
 //$fromserver = (in_array($server, array('127.0.0.1','localhost')) ? $server : $login.'@'.$server.":");

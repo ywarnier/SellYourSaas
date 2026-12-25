@@ -27,6 +27,27 @@ echo "# realname dir ---> $(dirname $(realpath ${0}))"
 export PID=${$}
 export scriptdir=$(dirname $(realpath ${0}))
 
+deploymentmode=$(grep '^deploymentmode=' /etc/sellyoursaas.conf | cut -d '=' -f 2)
+if [[ -z "$deploymentmode" ]]; then
+	deploymentmode="baremetal"
+fi
+if [[ ! "$deploymentmode" =~ ^[a-z][a-z0-9_]*$ ]]; then
+	echo "Invalid deploymentmode '$deploymentmode' in /etc/sellyoursaas.conf" 1>&2
+	exit 28
+fi
+deploylib="$scriptdir/lib/deploy_${deploymentmode}.sh"
+if [[ ! -f "$deploylib" ]]; then
+	echo "Unknown deploymentmode '$deploymentmode': library $deploylib not found" 1>&2
+	exit 28
+fi
+# Used by the sourced deployment library (Apache/PHP-FPM templates).
+phpversion=$(grep '^phpversion=' /etc/sellyoursaas.conf | cut -d '=' -f 2)
+export phpversion
+export deploymentmode
+# shellcheck source=scripts/lib/deploy_baremetal.sh
+# shellcheck disable=SC1091
+. "$deploylib"
+
 # possibility to change the directory of vhostfile templates
 templatesdir=`grep '^templatesdir=' /etc/sellyoursaas.conf | cut -d '=' -f 2`
 if [[ "x$templatesdir" != "x" ]]; then
@@ -253,6 +274,9 @@ testorconfirm="confirm"
 
 if [[ "$mode" == "upgrade" ]];then
 	echo `date +'%Y-%m-%d %H:%M:%S'`" ***** upgrade instance"
+	if [[ "$deploymentmode" == "docker" ]]; then
+		tenant_upgrade
+	else
 	if [ $lastversiondolibarrinstance -lt 4 ]
 	then
 		echo "Version too old."
@@ -515,6 +539,7 @@ if [[ "$mode" == "upgrade" ]];then
 			echo `date +'%Y-%m-%d %H:%M:%S'`" Upgrade failed, see $instancedir/documents/admin/temp/$fileoutputhtml - exit $upgradeerror"
 			exit $upgradeerror
 		fi
+	fi
 	fi
 fi
 

@@ -141,6 +141,8 @@ $emailsupervision='';
 $backuprsyncdayfrequency=1;	// Default value is an rsync every 1 day.
 $backupdumpdayfrequency=1;	// Default value is a sql dump every 1 day.
 $master_unique_id = '';
+$deploymentmode = 'baremetal';
+$dockerengine = 'docker';
 $fp = @fopen('/etc/sellyoursaas.conf', 'r');
 // Add each line to an array
 if ($fp) {
@@ -192,10 +194,22 @@ if ($fp) {
 		if ($tmpline[0] == 'master_unique_id') {
 			$master_unique_id = dol_string_nospecial($tmpline[1]);
 		}
+		if ($tmpline[0] == 'deploymentmode') {
+			$deploymentmode = preg_replace('/[^a-z0-9_]/', '', $tmpline[1]);
+		}
+		if ($tmpline[0] == 'dockerengine') {
+			$dockerengine = preg_replace('/[^a-z]/', '', $tmpline[1]);
+		}
 	}
 } else {
 	print "Failed to open /etc/sellyoursaas.conf file\n";
 	exit(-1);
+}
+if (empty($deploymentmode)) {
+	$deploymentmode = 'baremetal';
+}
+if ($dockerengine != 'docker' && $dockerengine != 'podman') {
+	$dockerengine = 'docker';
 }
 
 if (empty($emailfrom)) {
@@ -353,6 +367,10 @@ $server=($object->deployment_host ? $object->deployment_host : $object->array_op
 if (empty($login) || empty($dirdb)) {
 	print "Error: properties for instance ".$instance." are not registered completely (missing at least login or database name).\n";
 	exit(-5);
+}
+
+if ($deploymentmode == 'docker') {
+	print "Docker mode: restore into bind-mounted tenant directory ".$targetdir." (Dolibarr htdocs layout is not required)\n";
 }
 
 
@@ -530,6 +548,11 @@ if ($mode == 'testrsync' || $mode == 'test' || $mode == 'confirmrsync' || $mode 
 	$param[]="--exclude '*/htdocs/includes/tecnickcom/tcpdf/font/freefont-*'";
 	// For old versions
 	$param[]="--exclude '*/_source/*'";
+	if ($deploymentmode == 'docker') {
+		// Keep live tenant runtime files; they are not application content.
+		$param[]="--exclude '.env'";
+		$param[]="--exclude '.sellyoursaas/'";
+	}
 
 	if ($RSYNCDELETE) {
 		//$param[]="--backup --suffix=.old --delete --delete-excluded";
@@ -619,7 +642,7 @@ if ($mode == 'testdatabase' || $mode == 'test' || $mode == 'confirmdatabase' || 
 		$forglpi = 1;
 	}
 
-	if ($fordolibarr) {
+	if ($fordolibarr && $deploymentmode != 'docker') {
 		// Drop llx_accounting_account (if it exists)
 		$fullcommanddropa='echo "drop table llx_accounting_account;" | mysql -A -h '.$newserverbase.' -u '.$newloginbase.' -p'.$newpasswordbase.' -D '.$newdatabasedb;
 		$output=array();
@@ -706,6 +729,35 @@ if ($mode == 'testdatabase' || $mode == 'test' || $mode == 'confirmdatabase' || 
 }
 
 $now = dol_now();
+
+if ($deploymentmode == 'docker' && ($mode == 'confirm' || $mode == 'confirmrsync' || $mode == 'confirmdatabase') && empty($return_var) && empty($return_varmysql)) {
+	if ($mode == 'confirm' || $mode == 'confirmrsync') {
+		print dol_print_date(dol_now('gmt'), "%Y%m%d-%H%M%S", 'gmt').' Docker mode: restore bind-mount permissions on '.$targetdir."\n";
+		$chmodoutput = array();
+		$chmodreturn = 0;
+		if (in_array($server, array('127.0.0.1', 'localhost'))) {
+			$chmodcommand = 'chmod -R a+rwX '.escapeshellarg($targetdir);
+		} else {
+			$chmodcommand = "ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o PasswordAuthentication=no ".$login."@".$server." chmod -R a+rwX ".escapeshellarg($targetdir);
+		}
+		exec($chmodcommand, $chmodoutput, $chmodreturn);
+		if (!empty($chmodreturn)) {
+			print "Warning: failed to restore Docker bind-mount permissions on ".$targetdir."\n";
+		}
+	}
+
+	$containername = 'sellyoursaas-'.$object->instance;
+	print dol_print_date(dol_now('gmt'), "%Y%m%d-%H%M%S", 'gmt').' Docker mode: restart container '.$containername." after restore\n";
+	$restartoutput = array();
+	$restartreturn = 0;
+	exec(escapeshellcmd($dockerengine).' restart '.escapeshellarg($containername).' 2>&1', $restartoutput, $restartreturn);
+	if (!empty($restartreturn)) {
+		print "Warning: failed to restart container ".$containername.". Restart it as root with: ".$dockerengine." restart ".$containername."\n";
+		foreach ($restartoutput as $restartline) {
+			print $restartline."\n";
+		}
+	}
+}
 
 // Update database
 if (!sellyoursaasIsPaidInstance($object)) {

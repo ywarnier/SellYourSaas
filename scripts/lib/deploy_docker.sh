@@ -1,8 +1,9 @@
 #!/bin/bash
 #
 # Experimental Docker per-tenant runtime and provisioning helpers.
-# Sourced by action_deploy_undeploy.sh, action_suspend_unsuspend.sh and
-# action_customurl_instance.sh when deploymentmode=docker.
+# Sourced by action_deploy_undeploy.sh, action_suspend_unsuspend.sh,
+# action_customurl_instance.sh and action_upgrade_instance.sh when
+# deploymentmode=docker.
 #
 # Shared steps stay in the action scripts: DNS (BIND), MariaDB, cron,
 # cliafter, and instance/database archiving.
@@ -731,6 +732,65 @@ docker_restore_website_vhosts() {
 	done
 }
 
+docker_wait_ready() {
+	local timeout
+	local elapsed=0
+	local running
+	local health
+	local httpcode
+
+	timeout=$(docker_conf_get dockerreadytimeout "60")
+	if ! docker_is_safe_token "$timeout" '^[0-9]+$' || (( timeout < 1 || timeout > 600 )); then
+		docker_fail "Invalid dockerreadytimeout '$timeout' in /etc/sellyoursaas.conf" 28
+	fi
+
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Wait for container $containername readiness (timeout ${timeout}s)"
+	while (( elapsed < timeout )); do
+		running=$("$dockerengine" inspect -f '{{.State.Running}}' "$containername" 2>/dev/null || true)
+		if [[ "$running" == "true" ]]; then
+			health=$("$dockerengine" inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$containername" 2>/dev/null || true)
+			if [[ "$health" == "healthy" ]]; then
+				echo "$(date +'%Y-%m-%d %H:%M:%S') Container $containername is healthy"
+				return 0
+			fi
+			if [[ "$health" == "unhealthy" ]]; then
+				docker_fail "Container $containername is unhealthy after upgrade" 28
+			fi
+			if [[ -z "$health" ]]; then
+				if command -v curl >/dev/null 2>&1; then
+					httpcode=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${dockerport}/" || true)
+					if [[ "$httpcode" =~ ^[23][0-9][0-9]$ ]]; then
+						echo "$(date +'%Y-%m-%d %H:%M:%S') Container $containername answered HTTP $httpcode on 127.0.0.1:$dockerport"
+						return 0
+					fi
+				else
+					echo "$(date +'%Y-%m-%d %H:%M:%S') Container $containername is running"
+					return 0
+				fi
+			fi
+		fi
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+	docker_fail "Container $containername did not become ready within ${timeout}s" 28
+}
+
+docker_run_upgrade_cmd() {
+	local upgradecmd
+	upgradecmd=$(docker_conf_get dockerupgradecmd "")
+	if [[ -z "$upgradecmd" ]]; then
+		echo "$(date +'%Y-%m-%d %H:%M:%S') dockerupgradecmd is unset; skip post-upgrade migration"
+		return 0
+	fi
+	if docker_has_newline "$upgradecmd"; then
+		docker_fail "dockerupgradecmd contains invalid newline characters" 28
+	fi
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Run post-upgrade command in $containername"
+	if ! "$dockerengine" exec "$containername" sh -c "$upgradecmd"; then
+		docker_fail "Post-upgrade command failed in container $containername" 28
+	fi
+}
+
 # Public API -----------------------------------------------------------------
 
 deploy_prepare_user_and_dirs() {
@@ -1257,5 +1317,30 @@ if [[ "$mode" == "deploycustomurl" ]]; then
 	docker_update_trusted_hosts
 	docker_restart_container_if_running
 	docker_reload_apache "Failed to deploy custom URL for instance $instancename.$domainname"
+fi
+}
+
+tenant_upgrade() {
+# Upgrade a Docker tenant by recreating the container from the pinned image.
+
+if [[ "$mode" == "upgrade" ]]; then
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ***** Upgrade Docker instance $fqn"
+
+	docker_prepare_runtime 1
+	if [[ ! -d "$instancedir" ]]; then
+		docker_fail "Tenant directory $instancedir is missing" 28
+	fi
+	docker_load_persisted_port
+	docker_ensure_network
+	# Pull first so a registry failure leaves the current container running.
+	docker_pull_image
+	if [[ ! -f "$instancedir/.env" ]]; then
+		docker_write_env_file
+	else
+		docker_database_endpoint
+	fi
+	docker_run_container
+	docker_wait_ready
+	docker_run_upgrade_cmd
 fi
 }

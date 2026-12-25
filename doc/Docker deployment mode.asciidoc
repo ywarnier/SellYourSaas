@@ -15,7 +15,7 @@ This document describes the optional Docker deployment mode for SellYourSaas Dep
 
 Docker mode is an *opt-in* per-tenant runtime for Deployment servers. The default runtime remains *baremetal* (Unix user, Apache vhost, optional PHP-FPM / jail). Existing installs are unchanged until an administrator sets `deploymentmode=docker`.
 
-This document covers host prerequisites and the hybrid architecture. Experimental deploy, undeploy, suspend, unsuspend, rename and custom URL wiring lives in `scripts/lib/deploy_docker.sh`.
+This document covers host prerequisites and the hybrid architecture. Experimental deploy, undeploy, suspend, unsuspend, rename, custom URL and upgrade wiring lives in `scripts/lib/deploy_docker.sh`.
 
 See also *Documentation SellYourSaas - Deployment Servers - EN*.
 
@@ -37,6 +37,10 @@ In `/etc/sellyoursaas.conf` on the Deployment server:
 #dockernetwork=sellyoursaas
 # Container engine command (docker or podman)
 #dockerengine=docker
+# Optional post-upgrade command executed inside the tenant container
+#dockerupgradecmd=
+# Seconds to wait for tenant container health/readiness after upgrade
+#dockerreadytimeout=60
 ---------------
 
 * When `deploymentmode` is absent or set to `baremetal`, scripts keep the current baremetal behavior.
@@ -45,6 +49,8 @@ In `/etc/sellyoursaas.conf` on the Deployment server:
 * `dockerportbase` is the first loopback TCP port used to publish tenant containers (`127.0.0.1:<port>`).
 * `dockernetwork` is the dedicated container network (default name `sellyoursaas`).
 * `dockerengine` is `docker` or `podman`.
+* `dockerupgradecmd` is an optional command run inside the tenant container after a Docker upgrade (for example `chamilo-exec bin/console doctrine:migrations:migrate --no-interaction`). When the key is absent, the migration step is skipped.
+* `dockerreadytimeout` is how many seconds to wait for container health or HTTP readiness after an upgrade (default `60`).
 
 <<<<
 
@@ -118,10 +124,15 @@ DNS (BIND), shared MariaDB provisioning, cron, `cliafter`, backups, and instance
 
 == Lifecycle operations
 
-When `deploymentmode=docker`, `action_suspend_unsuspend.sh` and `action_customurl_instance.sh` use the Docker library:
+When `deploymentmode=docker`, `action_suspend_unsuspend.sh`, `action_customurl_instance.sh` and `action_upgrade_instance.sh` use the Docker library:
 
 * *Suspend* stops the tenant container `sellyoursaas-<fqn>` and swaps the Apache vhost to `vhostHttps-docker-sellyoursaas-suspended.template`.
 * *Maintenance* (`suspendmaintenance` / `suspendredirect`) keeps the container running so the support user-agent bypass can still reach the application, and swaps the vhost to `vhostHttps-docker-sellyoursaas-maintenance.template`.
 * *Unsuspend* starts the container if it is stopped (and recreates it from the pinned image if it is missing), then restores `vhostHttps-docker-sellyoursaas.template` with the persisted localhost port from `<instancedir>/.sellyoursaas/docker-port`.
 * *Rename* updates the container name from `sellyoursaas-<oldfqn>` to `sellyoursaas-<newfqn>`, rewrites `SYMFONY_TRUSTED_HOSTS` in the tenant `.env`, and recreates the Apache vhost for the new FQN with the same persisted port. An empty custom URL removes the `.custom.conf` vhost.
 * *Custom URL* creates or removes the custom-domain reverse-proxy vhost with the persisted port and updates `SYMFONY_TRUSTED_HOSTS` when needed.
+* *Upgrade* (`action_upgrade_instance.sh`) pulls the pinned `dockerimage`, stops and removes `sellyoursaas-<fqn>`, recreates the container with the same persisted port, `.env`, network, labels and bind mount, waits for health or HTTP readiness, then runs `dockerupgradecmd` when that key is set.
+
+== Backup and restore
+
+File backup and restore keep using the bind-mounted directory `<targetdir>/<osu>/<dbn>`. In Docker mode they do not require a Dolibarr `htdocs` tree. Restore leaves the live tenant `.env` and `.sellyoursaas` runtime files in place, restores bind-mount permissions, and restarts `sellyoursaas-<fqn>` after a confirmed restore so the container reloads the restored files.
