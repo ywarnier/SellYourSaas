@@ -15,7 +15,7 @@ This document describes the optional Docker deployment mode for SellYourSaas Dep
 
 Docker mode is an *opt-in* per-tenant runtime for Deployment servers. The default runtime remains *baremetal* (Unix user, Apache vhost, optional PHP-FPM / jail). Existing installs are unchanged until an administrator sets `deploymentmode=docker`.
 
-This document covers host prerequisites and the hybrid architecture. Runtime wiring of `scripts/lib/deploy_docker.sh` is added in later changes of the Docker mode series.
+This document covers host prerequisites and the hybrid architecture. Experimental deploy and undeploy wiring lives in `scripts/lib/deploy_docker.sh`. Suspend, unsuspend, rename and custom URL support is added in later changes of the Docker mode series.
 
 See also *Documentation SellYourSaas - Deployment Servers - EN*.
 

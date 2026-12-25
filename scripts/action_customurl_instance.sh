@@ -59,7 +59,18 @@ fi
 if [[ "x$htdocsdir" == "x" ]]; then
 	export htdocsdir="/htdocs"
 fi
-if [[ "x$templatesdir" != "x" ]]; then
+if [[ "$deploymentmode" == "docker" ]]; then
+	if [[ "x$templatesdir" != "x" ]]; then
+		export vhostfile="$templatesdir/vhostHttps-docker-sellyoursaas.template"
+		export vhostfilesuspended="$templatesdir/vhostHttps-docker-sellyoursaas-suspended.template"
+		export vhostfilemaintenance="$templatesdir/vhostHttps-docker-sellyoursaas-maintenance.template"
+	else
+		export vhostfile="$scriptdir/templates/vhostHttps-docker-sellyoursaas.template"
+		export vhostfilesuspended="$scriptdir/templates/vhostHttps-docker-sellyoursaas-suspended.template"
+		export vhostfilemaintenance="$scriptdir/templates/vhostHttps-docker-sellyoursaas-maintenance.template"
+	fi
+	export fpmpoolfiletemplate="$scriptdir/templates/osuxxx.template"
+elif [[ "x$templatesdir" != "x" ]]; then
   if [[ "x$phpfpm" != "x" ]]; then
     export vhostfile="$templatesdir/vhostHttps-phpfpm-sellyoursaas.template"
     export vhostfilesuspended="$templatesdir/vhostHttps-phpfpm-sellyoursaas-suspended.template"
