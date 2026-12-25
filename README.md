@@ -104,6 +104,8 @@ Built on top of [Dolibarr ERP & CRM](https://www.dolibarr.org/), SellYourSaaS gi
 2. Enable the **SellYourSaaS** module from the Dolibarr admin interface.
 3. Follow the documentation below to define packages, create services, and deploy.
 
+A tentative Docker Compose stack for local development and testing is described in [doc/DOCKER_COMPOSE.md](doc/DOCKER_COMPOSE.md). It is not a production master or deployment server.
+
 ---
 
 ## 📚 Documentation

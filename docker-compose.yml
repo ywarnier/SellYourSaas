@@ -1,0 +1,116 @@
+# Tentative local development / testing stack for SellYourSaas.
+#
+# This is NOT a production master or deployment server. It only runs Dolibarr
+# with this repository mounted as the SellYourSaas custom module, plus MariaDB
+# and an optional Mailpit catcher for outgoing mail.
+#
+# Compatibility (see core/modules/modSellYourSaas.class.php and doc/):
+#   - SellYourSaas requires Dolibarr 20.0 or later (need_dolibarr_version 20.0.-5)
+#   - README.md requires PHP 7.4+
+#   - ChangeLog.md: full PHP 8.4 support needs Dolibarr v22
+# Default image: official dolibarr/dolibarr:22.0.5-php8.4
+#   PHP extensions in that image: mysqli, gd, intl, zip, soap, tidy, ldap, imap,
+#   calendar, pdo_mysql. Production SellYourSaas also uses php-ssh2, php-imagick,
+#   php-memcached and similar packages; those are not in the official image.
+#
+# Quick start:
+#   cp .env.example .env
+#   docker compose up -d
+#   See doc/DOCKER_COMPOSE.md
+
+name: sellyoursaas-dev
+
+services:
+  mariadb:
+    image: ${MARIADB_IMAGE:-mariadb:11.4}
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change-me-root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-dolidb}
+      MYSQL_USER: ${MYSQL_USER:-dolidbuser}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change-me-db}
+      MARIADB_AUTO_UPGRADE: "1"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --init-connect=SET NAMES utf8mb4
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - sellyoursaas
+
+  dolibarr:
+    image: ${DOLIBARR_IMAGE:-dolibarr/dolibarr:22.0.5-php8.4}
+    restart: unless-stopped
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    ports:
+      - "${SELLYOURSAAS_PORT:-8080}:80"
+    environment:
+      # Local development defaults. Override in .env. Do not reuse these values
+      # on a real server.
+      DOLI_INSTALL_AUTO: "1"
+      DOLI_PROD: "0"
+      DOLI_INIT_DEMO: ${DOLI_INIT_DEMO:-0}
+      DOLI_DB_TYPE: mysqli
+      DOLI_DB_HOST: mariadb
+      DOLI_DB_HOST_PORT: "3306"
+      DOLI_DB_NAME: ${MYSQL_DATABASE:-dolidb}
+      DOLI_DB_USER: ${MYSQL_USER:-dolidbuser}
+      DOLI_DB_PASSWORD: ${MYSQL_PASSWORD:-change-me-db}
+      DOLI_URL_ROOT: ${DOLI_URL_ROOT:-http://localhost:8080}
+      DOLI_ADMIN_LOGIN: ${DOLI_ADMIN_LOGIN:-admin}
+      DOLI_ADMIN_PASSWORD: ${DOLI_ADMIN_PASSWORD:-change-me-admin}
+      DOLI_INSTANCE_UNIQUE_ID: ${DOLI_INSTANCE_UNIQUE_ID:-change-me-instance-id}
+      DOLI_COMPANY_NAME: ${DOLI_COMPANY_NAME:-SellYourSaas Local}
+      DOLI_COMPANY_COUNTRYCODE: ${DOLI_COMPANY_COUNTRYCODE:-FR}
+      # Official image variable is DOLI_ENABLE_MODULES (module names without the
+      # "mod" prefix). SellYourSaas depends on Agenda, Facture, Product/Service,
+      # Banque, Cron, Categorie, Contrat, GeoIPMaxmind and Stripe. Activation
+      # runs only on first install; you can also enable the module from the UI.
+      DOLI_ENABLE_MODULES: ${DOLI_ENABLE_MODULES:-Agenda,Banque,Categorie,Contrat,Cron,Facture,GeoIPMaxmind,Product,Service,Stripe,SellYourSaas}
+      DOLI_CRON: ${DOLI_CRON:-0}
+      WWW_USER_ID: ${WWW_USER_ID:-1000}
+      WWW_GROUP_ID: ${WWW_GROUP_ID:-1000}
+      PHP_INI_DATE_TIMEZONE: ${PHP_INI_DATE_TIMEZONE:-UTC}
+      PHP_INI_MEMORY_LIMIT: ${PHP_INI_MEMORY_LIMIT:-512M}
+      PHP_INI_UPLOAD_MAX_FILESIZE: ${PHP_INI_UPLOAD_MAX_FILESIZE:-20M}
+      PHP_INI_POST_MAX_SIZE: ${PHP_INI_POST_MAX_SIZE:-22M}
+      # SellYourSaas setup checks allow_url_fopen. Official image default is 0.
+      PHP_INI_ALLOW_URL_FOPEN: ${PHP_INI_ALLOW_URL_FOPEN:-1}
+    volumes:
+      # Official image document root is /var/www/html (custom modules live in
+      # /var/www/html/custom). Mount this repository read-write so local edits
+      # are visible immediately.
+      - .:/var/www/html/custom/sellyoursaas
+      - dolibarr-documents:/var/www/documents
+    networks:
+      - sellyoursaas
+
+  # Optional mail catcher. Start with: docker compose --profile mail up -d
+  # Then point Dolibarr SMTP to host "mailpit", port 1025, no authentication.
+  # Web UI: http://localhost:${MAILPIT_UI_PORT:-8025}
+  mailpit:
+    image: ${MAILPIT_IMAGE:-axllent/mailpit:v1.35.1}
+    profiles: ["mail"]
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+    networks:
+      - sellyoursaas
+
+volumes:
+  mariadb-data:
+  dolibarr-documents:
+
+networks:
+  sellyoursaas:
+    driver: bridge
